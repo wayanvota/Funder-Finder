@@ -8,6 +8,7 @@ import time
 import urllib.request
 from pathlib import Path
 
+import httpx
 import pytest
 from playwright.sync_api import Playwright, expect, sync_playwright
 from pypdf import PdfWriter
@@ -23,8 +24,7 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _pdf_bytes(text: str) -> bytes:
-    writer = PdfWriter()
+def _add_text_page(writer: PdfWriter, text: str) -> None:
     page = writer.add_blank_page(width=612, height=792)
     font = DictionaryObject({
         NameObject("/Type"): NameObject("/Font"),
@@ -39,6 +39,12 @@ def _pdf_bytes(text: str) -> bytes:
     stream.set_data(f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1"))
     page[NameObject("/Resources")] = resources
     page[NameObject("/Contents")] = writer._add_object(stream)
+
+
+def _pdf_bytes(*pages: str) -> bytes:
+    writer = PdfWriter()
+    for text in pages:
+        _add_text_page(writer, text)
     output = io.BytesIO()
     writer.write(output)
     return output.getvalue()
@@ -168,6 +174,33 @@ def test_u06_pdf_attach_and_clear(page):
     expect(page.locator("#input")).to_have_value("Find grants that fit this proposal.")
     page.locator("#clearPdf").click()
     expect(page.locator("#attached")).to_be_empty()
+
+
+def test_proposal_pdf_preserves_amount_and_second_page_condition(live_server):
+    first = "We request $42,500 for a bus route."
+    second = "The county has not approved the match."
+    response = httpx.post(
+        f"{live_server}/api/upload",
+        files={"file": ("proposal.pdf", _pdf_bytes(first, second), "application/pdf")},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["proposal_id"]
+    assert " ".join(result["preview"].split()) == f"{first} {second}"
+
+
+def test_proposal_pdf_without_text_is_rejected(live_server):
+    writer = PdfWriter()
+    writer.add_blank_page(width=612, height=792)
+    blank = io.BytesIO()
+    writer.write(blank)
+    response = httpx.post(
+        f"{live_server}/api/upload",
+        files={"file": ("blank.pdf", blank.getvalue(), "application/pdf")},
+    )
+    assert response.status_code == 422
+    assert "Could not extract text" in response.json()["detail"]
+    assert "proposal_id" not in response.json()
 
 
 def test_u07_provider_failure_is_honest_and_retryable(page):
